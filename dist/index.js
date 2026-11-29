@@ -9955,6 +9955,11 @@ module.exports = class RateLimiterAbstract {
  * 8. master sends 'resolve' or 'reject' command to worker
  * 9. worker resolves or rejects promise depending on message from master
  *
+ * Master may start after a worker or restart while workers keep running:
+ * - postponed requests make worker send 'init' again until master answers
+ * - master answers a request for an unknown keyPrefix with 'init' and 'reinit' flag,
+ *   then worker sends 'init' and repeats that request
+ *
  */
 
 const cluster = __nccwpck_require__(9907);
@@ -9964,6 +9969,7 @@ const RateLimiterMemory = __nccwpck_require__(4544);
 const RateLimiterRes = __nccwpck_require__(449);
 
 const channel = 'rate_limiter_flexible';
+const initResendIntervalMs = 100;
 let masterInstance = null;
 
 const masterSendToWorker = function (worker, msg, type, res) {
@@ -9987,12 +9993,48 @@ const masterSendToWorker = function (worker, msg, type, res) {
   });
 };
 
+/**
+ * Prepare options to send to master
+ * Master will create rate limiter depending on options
+ *
+ * @returns {{points: *, duration: *, blockDuration: *, execEvenly: *, execEvenlyMinDelayMs: *, keyPrefix: *}}
+ */
+const getOpts = function () {
+  return {
+    points: this.points,
+    duration: this.duration,
+    blockDuration: this.blockDuration,
+    execEvenly: this.execEvenly,
+    execEvenlyMinDelayMs: this.execEvenlyMinDelayMs,
+    keyPrefix: this.keyPrefix,
+  };
+};
+
+const workerSendInit = function () {
+  if (Date.now() - this._initSentAt < initResendIntervalMs) {
+    return;
+  }
+
+  this._initSentAt = Date.now();
+  process.send({
+    channel,
+    type: 'init',
+    opts: getOpts.call(this),
+  });
+};
+
 const workerWaitInit = function (payload) {
   setTimeout(() => {
+    // The caller already got a timeout, so sending now would only consume points
+    if (typeof this._promises[payload.promiseId] === 'undefined') {
+      return;
+    }
+
     if (this._initiated) {
       process.send(payload);
-      // Promise will be removed by timeout if too long
-    } else if (typeof this._promises[payload.promiseId] !== 'undefined') {
+    } else {
+      // 'init' is lost if master isn't listening yet
+      workerSendInit.call(this);
       workerWaitInit.call(this, payload);
     }
   }, 30);
@@ -10011,6 +10053,9 @@ const workerSendToMaster = function (func, promiseId, key, arg, opts) {
     },
   };
 
+  // Kept to repeat the request, if master restarts and doesn't know this rate limiter anymore
+  this._promises[promiseId].payload = payload;
+
   if (!this._initiated) {
     // Wait init before sending messages to master
     workerWaitInit.call(this, payload);
@@ -10020,7 +10065,19 @@ const workerSendToMaster = function (func, promiseId, key, arg, opts) {
 };
 
 const masterProcessMsg = function (worker, msg) {
-  if (!msg || msg.channel !== channel || typeof this._rateLimiters[msg.keyPrefix] === 'undefined') {
+  if (!msg || msg.channel !== channel) {
+    return false;
+  }
+
+  if (typeof this._rateLimiters[msg.keyPrefix] === 'undefined') {
+    // Master restarted, so worker has to create its rate limiter again
+    worker.send({
+      channel,
+      type: 'init',
+      reinit: true,
+      keyPrefix: msg.keyPrefix,
+      promiseId: msg.promiseId,
+    });
     return false;
   }
 
@@ -10092,22 +10149,6 @@ const workerProcessMsg = function (msg) {
 
     delete this._promises[msg.promiseId];
   }
-};
-/**
- * Prepare options to send to master
- * Master will create rate limiter depending on options
- *
- * @returns {{points: *, duration: *, blockDuration: *, execEvenly: *, execEvenlyMinDelayMs: *, keyPrefix: *}}
- */
-const getOpts = function () {
-  return {
-    points: this.points,
-    duration: this.duration,
-    blockDuration: this.blockDuration,
-    execEvenly: this.execEvenly,
-    execEvenlyMinDelayMs: this.execEvenlyMinDelayMs,
-    keyPrefix: this.keyPrefix,
-  };
 };
 
 const savePromise = function (resolve, reject) {
@@ -10230,21 +10271,26 @@ class RateLimiterClusterWorker extends RateLimiterAbstract {
     this.timeoutMs = opts.timeoutMs;
 
     this._initiated = false;
+    this._initSentAt = 0;
 
     process.on('message', (msg) => {
       if (msg && msg.channel === channel && msg.type === 'init' && msg.keyPrefix === this.keyPrefix) {
-        this._initiated = true;
+        if (msg.reinit) {
+          this._initiated = false;
+          workerSendInit.call(this);
+          if (typeof this._promises[msg.promiseId] !== 'undefined') {
+            workerWaitInit.call(this, this._promises[msg.promiseId].payload);
+          }
+        } else {
+          this._initiated = true;
+        }
       } else {
         workerProcessMsg.call(this, msg);
       }
     });
 
     // Create limiter on master with specific options
-    process.send({
-      channel,
-      type: 'init',
-      opts: getOpts.call(this),
-    });
+    workerSendInit.call(this);
 
     this._promises = {};
   }
@@ -10810,39 +10856,30 @@ class RateLimiterDynamo extends RateLimiterStoreAbstract {
         this.tableCreated = opts.tableCreated;
         this.ttlManuallySet = opts.ttlSet;
         
-        if (!this.tableCreated) {
-          this._createTable(opts.dynamoTableOpts)
-          .then((data) => {
-            this.tableCreated = true;
-
-            this._setTTL()
-            .finally(() => {
-              // Callback invocation
-              if (typeof cb === 'function') {
-                cb();
-              }
+        const ready = this.tableCreated
+          ? this._setTTL()
+          : this._createTable(opts.dynamoTableOpts)
+            .then(() => {
+              this.tableCreated = true;
+              return this._setTTL();
             });
-            
-          })
-          .catch( err => {
-            //callback invocation
+
+        // Callback invocation: an error from creating the table or from setting
+        // its TTL goes to the callback when there is one, and is thrown otherwise.
+        ready.then(
+          () => {
+            if (typeof cb === 'function') {
+              cb();
+            }
+          },
+          (err) => {
             if (typeof cb === 'function') {
               cb(err);
             } else {
               throw err;
             }
-          });
-
-        } else {
-
-          this._setTTL()
-          .finally(() => {
-            // Callback invocation
-            if (typeof cb === 'function') {
-              cb();
-            }
-          });
-        }
+          }
+        );
     }
 
     get tableName() {
@@ -11479,10 +11516,14 @@ class RateLimiterMemcache extends RateLimiterStoreAbstract {
     return res;
   }
 
+  _getStoredMsDuration(msDuration) {
+    return this._getSecDuration(msDuration) * 1000;
+  }
+
   _upsert(rlKey, points, msDuration, forceExpire = false, options = {}) {
     return new Promise((resolve, reject) => {
       const nowMs = Date.now();
-      const secDuration = Math.floor(msDuration / 1000);
+      const secDuration = this._getSecDuration(msDuration);
 
       if (forceExpire) {
         this.client.set(rlKey, points, secDuration, (err) => {
@@ -11691,9 +11732,10 @@ class RateLimiterMemory extends RateLimiterAbstract {
   }
 
   set(key, points, secDuration) {
-    const msDuration = (secDuration >= 0 ? secDuration : this.duration) * 1000;
+    const duration = secDuration >= 0 ? secDuration : this.duration;
+    const msDuration = duration * 1000;
 
-    this._memoryStorage.set(this.getKey(key), points, secDuration);
+    this._memoryStorage.set(this.getKey(key), points, duration);
     return Promise.resolve(
       new RateLimiterRes(0, msDuration === 0 ? -1 : msDuration, points)
     );
@@ -13255,6 +13297,10 @@ class RateLimiterRedis extends RateLimiterStoreAbstract {
     return res;
   }
 
+  _getStoredMsDuration(msDuration) {
+    return this._getSecDuration(msDuration) * 1000;
+  }
+
   async _upsert(rlKey, points, msDuration, forceExpire = false) {
     if(
       typeof points == 'string'
@@ -13270,7 +13316,7 @@ class RateLimiterRedis extends RateLimiterStoreAbstract {
       throw new Error('Redis connection is not ready');
     }
 
-    const secDuration = Math.floor(msDuration / 1000);
+    const secDuration = this._getSecDuration(msDuration);
 
     if (forceExpire) {
       const multi = this.client.multi();
@@ -13483,6 +13529,10 @@ class RateLimiterRedisNonAtomic extends RateLimiterStoreAbstract {
     return this._execMulti(multi);
   }
 
+  _getStoredMsDuration(msDuration) {
+    return this._getSecDuration(msDuration) * 1000;
+  }
+
   async _upsert(rlKey, points, msDuration, forceExpire = false) {
     if (
       typeof points == 'string'
@@ -13499,7 +13549,7 @@ class RateLimiterRedisNonAtomic extends RateLimiterStoreAbstract {
     }
 
     const parsedPoints = typeof points === 'string' ? parseInt(points, 10) : points;
-    const secDuration = Math.floor(msDuration / 1000);
+    const secDuration = this._getSecDuration(msDuration);
 
     if (forceExpire) {
       await this._setKey(rlKey, parsedPoints, secDuration);
@@ -14054,7 +14104,7 @@ module.exports = class RateLimiterStoreAbstract extends RateLimiterInsuredAbstra
       let blockPromise = Promise.resolve();
       // Block only first time when consumed reaches the block threshold
       if (this.blockDuration > 0 && this._crossedBlockThreshold(res.consumedPoints, changedPoints)) {
-        res.msBeforeNext = this.msBlockDuration;
+        res.msBeforeNext = this._getStoredMsDuration(this.msBlockDuration);
         blockPromise = this._block(rlKey, res.consumedPoints, this.msBlockDuration, options);
       }
 
@@ -14155,6 +14205,33 @@ module.exports = class RateLimiterStoreAbstract extends RateLimiterInsuredAbstra
 
   _getBlockedPoints() {
     return this._isBlockOnConsumedEnabled() ? this.blockOnConsumed : this.points + 1;
+  }
+
+  /**
+   * Whole seconds for stores that take expiry in seconds.
+   * Anything between 0 and 1 second becomes 1 second, otherwise flooring would turn it into 0,
+   * which these stores read as "never expire". 0 stays 0.
+   *
+   * @param {number} msDuration
+   * @return {number}
+   */
+  _getSecDuration(msDuration) {
+    if (msDuration > 0 && msDuration < 1000) {
+      return 1;
+    }
+    return Math.floor(msDuration / 1000);
+  }
+
+  /**
+   * How long the store keeps a key for msDuration, in milliseconds.
+   * Stores that take expiry in whole seconds override this, so the returned msBeforeNext
+   * matches the stored expiry.
+   *
+   * @param {number} msDuration
+   * @return {number}
+   */
+  _getStoredMsDuration(msDuration) {
+    return msDuration;
   }
 
   /**
@@ -14323,7 +14400,8 @@ module.exports = class RateLimiterStoreAbstract extends RateLimiterInsuredAbstra
     return new Promise((resolve, reject) => {
       this._upsert(rlKey, initPoints, msDuration, true, options)
         .then(() => {
-          resolve(new RateLimiterRes(0, msDuration > 0 ? msDuration : -1, initPoints));
+          const storedMsDuration = this._getStoredMsDuration(msDuration);
+          resolve(new RateLimiterRes(0, storedMsDuration > 0 ? storedMsDuration : -1, initPoints));
         })
         .catch((err) => {
           this._handleError(err, 'block', resolve, reject, [this.parseKey(rlKey), msDuration / 1000, options]);
@@ -14343,7 +14421,8 @@ module.exports = class RateLimiterStoreAbstract extends RateLimiterInsuredAbstra
     return new Promise((resolve, reject) => {
       this._upsert(rlKey, points, msDuration, true, options)
         .then(() => {
-          resolve(new RateLimiterRes(0, msDuration > 0 ? msDuration : -1, points));
+          const storedMsDuration = this._getStoredMsDuration(msDuration);
+          resolve(new RateLimiterRes(0, storedMsDuration > 0 ? storedMsDuration : -1, points));
         })
         .catch((err) => {
           this._handleError(err, 'set', resolve, reject, [this.parseKey(rlKey), points, msDuration / 1000, options]);
@@ -14529,12 +14608,16 @@ class RateLimiterValkey extends RateLimiterStoreAbstract {
     return res;
   }
 
+  _getStoredMsDuration(msDuration) {
+    return this._getSecDuration(msDuration) * 1000;
+  }
+
   _upsert(rlKey, points, msDuration, forceExpire = false) {
     if (!this._isValkeyReady()) {
       throw new Error('Valkey connection is not ready');
     }
 
-    const secDuration = Math.floor(msDuration / 1000);
+    const secDuration = this._getSecDuration(msDuration);
 
     if (forceExpire) {
       const multi = this.client.multi();
@@ -14740,6 +14823,10 @@ class RateLimiterValkeyGlide extends RateLimiterStoreAbstract {
     return true;
   }
 
+  _getStoredMsDuration(msDuration) {
+    return this._getSecDuration(msDuration) * 1000;
+  }
+
   /**
    * Update or insert the rate limiter record
    *
@@ -14753,7 +14840,7 @@ class RateLimiterValkeyGlide extends RateLimiterStoreAbstract {
    */
   async _upsert(rlKey, pointsToConsume, msDuration, forceExpire = false, options = {}) {
     await this._loadScripts();
-    const secDuration = Math.floor(msDuration / 1000);
+    const secDuration = this._getSecDuration(msDuration);
     if (forceExpire) {
       if (secDuration > 0) {
         await this.client.set(
@@ -14954,6 +15041,18 @@ module.exports = BlockedKeys;
 const Record = __nccwpck_require__(749);
 const RateLimiterRes = __nccwpck_require__(449);
 
+let AsyncResource;
+try {
+  ({ AsyncResource } = __nccwpck_require__(290)); // eslint-disable-line global-require
+} catch (e) {
+  // Non-Node runtimes or bundles without async_hooks fall back to running in the caller's context.
+}
+
+// Bind once at module load so lazily constructed limiters don't capture a request's AsyncLocalStorage context.
+const runOutsideCallerContext = AsyncResource && AsyncResource.bind
+  ? AsyncResource.bind(callback => callback())
+  : callback => callback();
+
 module.exports = class MemoryStorage {
   constructor() {
     /**
@@ -14996,9 +15095,9 @@ module.exports = class MemoryStorage {
     this._storage.set(key, record);
 
     if (durationMs > 0) {
-      record.timeoutId = setTimeout(() => {
+      record.timeoutId = runOutsideCallerContext(() => setTimeout(() => {
         this._storage.delete(key);
-      }, durationMs);
+      }, durationMs));
       if (record.timeoutId.unref) {
         record.timeoutId.unref();
       }
@@ -15072,9 +15171,9 @@ module.exports = class MemoryStorage {
     this._storage.set(key, record);
 
     if (durationMs > 0) {
-      record.timeoutId = setTimeout(() => {
+      record.timeoutId = runOutsideCallerContext(() => setTimeout(() => {
         this._storage.delete(key);
-      }, durationMs);
+      }, durationMs));
       if (record.timeoutId.unref) {
         record.timeoutId.unref();
       }
@@ -47392,6 +47491,14 @@ module.exports = require("assert");
 
 /***/ }),
 
+/***/ 290:
+/***/ ((module) => {
+
+"use strict";
+module.exports = require("async_hooks");
+
+/***/ }),
+
 /***/ 9907:
 /***/ ((module) => {
 
@@ -48413,7 +48520,6 @@ __nccwpck_require__.d(core_dist_namespaceObject, {
   UserImpersonationTokens: () => (UserImpersonationTokens),
   UserModeration: () => (UserModeration),
   UserSSHKeys: () => (UserSSHKeys),
-  UserStarredMetricsDashboard: () => (UserStarredMetricsDashboard),
   UserSupportPin: () => (UserSupportPin),
   Users: () => (Users),
   VirtualRegistriesCleanupPolicies: () => (VirtualRegistriesCleanupPolicies),
@@ -50204,7 +50310,8 @@ var Debian = class extends BaseResource {
 		const { showExpanded } = options || {};
 		const url = getPrefixedUrl(`dists/${distribution}/${component}/binary-${architecture}/Packages`, {
 			projects: projectId,
-			groups: groupId ? `${groupId}/-` : void 0
+			groups: groupId,
+			"-": !!groupId
 		});
 		return RequestHelper.get()(this, url, { showExpanded });
 	}
@@ -50216,7 +50323,8 @@ var Debian = class extends BaseResource {
 		const { showExpanded } = options || {};
 		const url = getPrefixedUrl(`packages/debian/dists/${distribution}/Release`, {
 			projects: projectId,
-			groups: groupId ? `${groupId}/-` : void 0
+			groups: groupId,
+			"-": !!groupId
 		});
 		return RequestHelper.get()(this, url, { showExpanded });
 	}
@@ -50228,7 +50336,8 @@ var Debian = class extends BaseResource {
 		const { showExpanded } = options || {};
 		const url = getPrefixedUrl(`packages/debian/dists/${distribution}/InRelease`, {
 			projects: projectId,
-			groups: groupId ? `${groupId}/-` : void 0
+			groups: groupId,
+			"-": !!groupId
 		});
 		return RequestHelper.get()(this, url, { showExpanded });
 	}
@@ -50240,7 +50349,8 @@ var Debian = class extends BaseResource {
 		const { showExpanded } = options || {};
 		const url = getPrefixedUrl(`packages/debian/dists/${distribution}/Release.gpg`, {
 			projects: projectId,
-			groups: groupId ? `${groupId}/-` : void 0
+			groups: groupId,
+			"-": !!groupId
 		});
 		return RequestHelper.get()(this, url, { showExpanded });
 	}
@@ -50264,7 +50374,8 @@ var Debian = class extends BaseResource {
 		const { sudo, showExpanded, ...searchParams } = options || {};
 		const url = getPrefixedUrl("debian_distributions", {
 			projects: projectId,
-			groups: groupId ? `${groupId}/-` : void 0
+			groups: groupId,
+			"-": !!groupId
 		});
 		return RequestHelper.get()(this, url, {
 			sudo,
@@ -50280,7 +50391,8 @@ var Debian = class extends BaseResource {
 		const { sudo, showExpanded, ...searchParams } = options || {};
 		const url = getPrefixedUrl(`debian_distributions/${codename}`, {
 			projects: projectId,
-			groups: groupId ? `${groupId}/-` : void 0
+			groups: groupId,
+			"-": !!groupId
 		});
 		return RequestHelper.get()(this, url, {
 			sudo,
@@ -50296,7 +50408,8 @@ var Debian = class extends BaseResource {
 		const { showExpanded, ...searchParams } = options || {};
 		const url = getPrefixedUrl(`debian_distributions/${codename}/key.asc`, {
 			projects: projectId,
-			groups: groupId ? `${groupId}/-` : void 0
+			groups: groupId,
+			"-": !!groupId
 		});
 		return RequestHelper.get()(this, url, {
 			showExpanded,
@@ -50311,7 +50424,8 @@ var Debian = class extends BaseResource {
 		const { sudo, showExpanded, ...body } = options || {};
 		const url = getPrefixedUrl("debian_distributions", {
 			projects: projectId,
-			groups: groupId ? `${groupId}/-` : void 0
+			groups: groupId,
+			"-": !!groupId
 		});
 		return RequestHelper.post()(this, url, {
 			sudo,
@@ -50327,7 +50441,8 @@ var Debian = class extends BaseResource {
 		const { sudo, showExpanded, ...body } = options || {};
 		const url = getPrefixedUrl(`debian_distributions/${codename}`, {
 			projects: projectId,
-			groups: groupId ? `${groupId}/-` : void 0
+			groups: groupId,
+			"-": !!groupId
 		});
 		return RequestHelper.put()(this, url, {
 			sudo,
@@ -50343,7 +50458,8 @@ var Debian = class extends BaseResource {
 		const { sudo, showExpanded, ...searchParams } = options || {};
 		const url = getPrefixedUrl(`debian_distributions/${codename}`, {
 			projects: projectId,
-			groups: groupId ? `${groupId}/-` : void 0
+			groups: groupId,
+			"-": !!groupId
 		});
 		return RequestHelper.del()(this, url, {
 			sudo,
@@ -50359,7 +50475,8 @@ var Debian = class extends BaseResource {
 		const { showExpanded, ...searchParams } = options || {};
 		const url = getPrefixedUrl(`dists/${distribution}/${component}/binary-${architecture}/by-hash/SHA256/${fileSha256}`, {
 			projects: projectId,
-			groups: groupId ? `${groupId}/-` : void 0
+			groups: groupId,
+			"-": !!groupId
 		});
 		return RequestHelper.get()(this, url, {
 			showExpanded,
@@ -50374,7 +50491,8 @@ var Debian = class extends BaseResource {
 		const { showExpanded, ...searchParams } = options || {};
 		const url = getPrefixedUrl(`dists/${distribution}/${component}/debian-installer/binary-${architecture}/Packages`, {
 			projects: projectId,
-			groups: groupId ? `${groupId}/-` : void 0
+			groups: groupId,
+			"-": !!groupId
 		});
 		return RequestHelper.get()(this, url, {
 			showExpanded,
@@ -50389,7 +50507,8 @@ var Debian = class extends BaseResource {
 		const { showExpanded, ...searchParams } = options || {};
 		const url = getPrefixedUrl(`dists/${distribution}/${component}/debian-installer/binary-${architecture}/by-hash/SHA256/${fileSha256}`, {
 			projects: projectId,
-			groups: groupId ? `${groupId}/-` : void 0
+			groups: groupId,
+			"-": !!groupId
 		});
 		return RequestHelper.get()(this, url, {
 			showExpanded,
@@ -50404,7 +50523,8 @@ var Debian = class extends BaseResource {
 		const { showExpanded } = options || {};
 		const url = getPrefixedUrl(`dists/${distribution}/${component}/source/Sources`, {
 			projects: projectId,
-			groups: groupId ? `${groupId}/-` : void 0
+			groups: groupId,
+			"-": !!groupId
 		});
 		return RequestHelper.get()(this, url, { showExpanded });
 	}
@@ -50416,7 +50536,8 @@ var Debian = class extends BaseResource {
 		const { showExpanded } = options || {};
 		const url = getPrefixedUrl(`dists/${distribution}/${component}/source/by-hash/SHA256/${fileSha256}`, {
 			projects: projectId,
-			groups: groupId ? `${groupId}/-` : void 0
+			groups: groupId,
+			"-": !!groupId
 		});
 		return RequestHelper.get()(this, url, { showExpanded });
 	}
@@ -50796,7 +50917,7 @@ var License = class extends BaseResource {
 	}
 	show(licenseId, options) {
 		const { sudo, showExpanded } = options || {};
-		const url = getPrefixedUrl("license", { license: licenseId });
+		const url = getPrefixedUrl("", { license: licenseId || true });
 		return RequestHelper.get()(this, url, {
 			sudo,
 			showExpanded
@@ -50885,7 +51006,8 @@ var Maven = class extends BaseResource {
 		const { projectId, groupId, sudo, showExpanded } = options || {};
 		const url = getPrefixedUrl(`packages/maven/${path}/${filename}`, {
 			projects: projectId,
-			groups: groupId ? `${groupId}/-` : void 0
+			groups: groupId,
+			"-": !!groupId
 		});
 		return RequestHelper.get()(this, url, {
 			sudo,
@@ -50894,7 +51016,7 @@ var Maven = class extends BaseResource {
 	}
 	uploadPackageFile(projectId, path, packageFile, options) {
 		const { sudo, showExpanded } = options || {};
-		return RequestHelper.put()(this, endpoint`projects/${projectId}/packages/maven/${path}/${packageFile.filename}`, {
+		return RequestHelper.put()(this, getPrefixedUrl(`packages/maven/${path}/${packageFile.filename}`, { projects: projectId }), {
 			sudo,
 			showExpanded,
 			body: createFormData({ file: [packageFile.content, packageFile.filename] })
@@ -51007,7 +51129,8 @@ var NPM = class extends BaseResource {
 		const { showExpanded, projectId, groupId } = options || {};
 		const prefix = getPrefixedUrl("packages/npm", {
 			projects: projectId,
-			groups: groupId ? `${groupId}/-` : void 0
+			groups: groupId,
+			"-": !!groupId
 		});
 		return RequestHelper.del()(this, `${prefix}/-/package/${packageName}/dist-tags/${tag}`, { showExpanded });
 	}
@@ -51015,7 +51138,8 @@ var NPM = class extends BaseResource {
 		const { showExpanded, projectId, groupId } = options || {};
 		const prefix = getPrefixedUrl("packages/npm", {
 			projects: projectId,
-			groups: groupId ? `${groupId}/-` : void 0
+			groups: groupId,
+			"-": !!groupId
 		});
 		return RequestHelper.put()(this, `${prefix}/-/package/${packageName}/dist-tags/${tag}`, { showExpanded });
 	}
@@ -51023,7 +51147,8 @@ var NPM = class extends BaseResource {
 		const { showExpanded, projectId, groupId } = options || {};
 		const prefix = getPrefixedUrl("packages/npm", {
 			projects: projectId,
-			groups: groupId ? `${groupId}/-` : void 0
+			groups: groupId,
+			"-": !!groupId
 		});
 		return RequestHelper.get()(this, `${prefix}/-/package/${packageName}/dist-tags`, { showExpanded });
 	}
@@ -51031,7 +51156,8 @@ var NPM = class extends BaseResource {
 		const { showExpanded, projectId, groupId } = options || {};
 		const prefix = getPrefixedUrl("packages/npm", {
 			projects: projectId,
-			groups: groupId ? `${groupId}/-` : void 0
+			groups: groupId,
+			"-": !!groupId
 		});
 		return RequestHelper.get()(this, `${prefix}/${packageName}`, { showExpanded });
 	}
@@ -51121,7 +51247,8 @@ var NuGet = class extends BaseResource {
 		});
 		const uri = getPrefixedUrl("packages/nuget", {
 			projects: projectId,
-			"groups/-": groupId
+			groups: groupId,
+			"-": !!groupId
 		});
 		return RequestHelper.get()(this, `${uri}/query`, {
 			showExpanded,
@@ -51139,7 +51266,8 @@ var NuGet = class extends BaseResource {
 		});
 		const uri = getPrefixedUrl("packages/nuget", {
 			projects: projectId,
-			"groups/-": groupId
+			groups: groupId,
+			"-": !!groupId
 		});
 		return RequestHelper.get()(this, `${uri}/metadata/${packageName}/index`, { showExpanded });
 	}
@@ -51155,7 +51283,8 @@ var NuGet = class extends BaseResource {
 		});
 		const uri = getPrefixedUrl("packages/nuget", {
 			projects: projectId,
-			"groups/-": groupId
+			groups: groupId,
+			"-": !!groupId
 		});
 		return RequestHelper.get()(this, `${uri}/index`, { showExpanded });
 	}
@@ -51167,7 +51296,8 @@ var NuGet = class extends BaseResource {
 		});
 		const uri = getPrefixedUrl("packages/nuget", {
 			projects: projectId,
-			"groups/-": groupId
+			groups: groupId,
+			"-": !!groupId
 		});
 		return RequestHelper.get()(this, `${uri}/metadata/${packageName}/${packageVersion}`, { showExpanded });
 	}
@@ -51219,7 +51349,8 @@ var NuGet = class extends BaseResource {
 		});
 		const uri = getPrefixedUrl("packages/nuget", {
 			projects: projectId,
-			"groups/-": groupId
+			groups: groupId,
+			"-": !!groupId
 		});
 		return RequestHelper.get()(this, `${uri}/v2`, { showExpanded });
 	}
@@ -51231,7 +51362,8 @@ var NuGet = class extends BaseResource {
 		});
 		const uri = getPrefixedUrl("packages/nuget", {
 			projects: projectId,
-			"groups/-": groupId
+			groups: groupId,
+			"-": !!groupId
 		});
 		return RequestHelper.get()(this, `${uri}/v2/$metadata`, { showExpanded });
 	}
@@ -51243,7 +51375,8 @@ var NuGet = class extends BaseResource {
 		});
 		const uri = getPrefixedUrl("packages/nuget", {
 			projects: projectId,
-			"groups/-": groupId
+			groups: groupId,
+			"-": !!groupId
 		});
 		const clonedService = { ...this };
 		clonedService.headers.Symbolchecksum = symbolChecksum;
@@ -51469,9 +51602,10 @@ var PyPI = class extends BaseResource {
 			projectId,
 			groupId
 		});
-		const url = getPrefixedUrl(endpoint`/packages/pypi/files/${sha}/${fileIdentifier}`, {
+		const url = getPrefixedUrl(endpoint`packages/pypi/files/${sha}/${fileIdentifier}`, {
 			projects: projectId,
-			groups: groupId
+			groups: groupId,
+			"-": !!groupId
 		});
 		const { sudo, showExpanded } = options || {};
 		return RequestHelper.get()(this, url, {
@@ -51484,9 +51618,10 @@ var PyPI = class extends BaseResource {
 			projectId,
 			groupId
 		});
-		const url = getPrefixedUrl(endpoint`/packages/pypi/simple/${packageName}`, {
+		const url = getPrefixedUrl(endpoint`packages/pypi/simple/${packageName}`, {
 			projects: projectId,
-			groups: groupId
+			groups: groupId,
+			"-": !!groupId
 		});
 		const { sudo, showExpanded } = options || {};
 		return RequestHelper.get()(this, url, {
@@ -51512,7 +51647,8 @@ var PyPI = class extends BaseResource {
 		});
 		const url = getPrefixedUrl("packages/pypi/simple", {
 			projects: projectId,
-			groups: groupId ? `${groupId}/-` : void 0
+			groups: groupId,
+			"-": !!groupId
 		});
 		const { sudo, showExpanded } = options || {};
 		return RequestHelper.get()(this, url, {
@@ -53369,8 +53505,8 @@ var TerraformModules = class extends BaseResource {
 	}
 	downloadFromProject(projectId, moduleName, moduleSystem, moduleVersion, options) {
 		const { showExpanded } = options || {};
-		const versionPath = moduleVersion || "";
-		return RequestHelper.get()(this, endpoint`projects/${projectId}/packages/terraform/modules/${moduleName}/${moduleSystem}/${versionPath}`, { showExpanded });
+		const basePath = endpoint`projects/${projectId}/packages/terraform/modules/${moduleName}/${moduleSystem}`;
+		return RequestHelper.get()(this, moduleVersion ? `${basePath}/${encodeURIComponent(moduleVersion)}` : basePath, { showExpanded });
 	}
 	uploadModule(projectId, moduleName, moduleSystem, moduleVersion, packageFile, options) {
 		const { showExpanded } = options || {};
@@ -53870,11 +54006,11 @@ var ContainerRegistryProtectionTagRules = class extends BaseResource {
 		});
 	}
 	edit(projectId, protectionRuleId, options) {
-		const { sudo, showExpanded, ...searchParams } = options || {};
+		const { sudo, showExpanded, ...body } = options || {};
 		return RequestHelper.patch()(this, endpoint`projects/${projectId}/registry/protection/tag/rules/${protectionRuleId}`, {
 			sudo,
 			showExpanded,
-			searchParams
+			body
 		});
 	}
 	remove(projectId, protectionRuleId, options) {
@@ -54712,7 +54848,7 @@ var GoogleCloudIntegration = class extends BaseResource {
 	}
 	integrationScript(projectId, options) {
 		const { sudo, showExpanded, ...searchParams } = options || {};
-		return RequestHelper.get()(this, endpoint`${projectId}/google_cloud/setup/integrations.sh`, {
+		return RequestHelper.get()(this, endpoint`projects/${projectId}/google_cloud/setup/integrations.sh`, {
 			sudo,
 			showExpanded,
 			searchParams
@@ -54720,7 +54856,7 @@ var GoogleCloudIntegration = class extends BaseResource {
 	}
 	runnerDeploymentProjectScript(projectId, options) {
 		const { sudo, showExpanded, ...searchParams } = options || {};
-		return RequestHelper.get()(this, endpoint`${projectId}/google_cloud/setup/runner_deployment_project.sh`, {
+		return RequestHelper.get()(this, endpoint`projects/${projectId}/google_cloud/setup/runner_deployment_project.sh`, {
 			searchParams,
 			showExpanded,
 			sudo
@@ -54748,7 +54884,7 @@ var Helm = class extends BaseResource {
 		return RequestHelper.post()(this, endpoint`projects/${projectId}/packages/helm/api/${channel}/charts`, {
 			sudo,
 			showExpanded,
-			body: createFormData({ chart })
+			body: createFormData({ chart: [chart.content, chart.filename] })
 		});
 	}
 	import(projectId, channel, chart, options) {
@@ -57115,14 +57251,10 @@ var Projects = class extends BaseResource {
 		return RequestHelper.put()(this, url, {
 			sudo,
 			showExpanded,
-			body: {
-				sudo,
-				showExpanded,
-				body: avatar ? createFormData(normalizeFormData({
-					...body,
-					avatar: [avatar.content, avatar.filename]
-				})) : body
-			}
+			body: avatar ? createFormData(normalizeFormData({
+				...body,
+				avatar: [avatar.content, avatar.filename]
+			})) : body
 		});
 	}
 	fork(projectId, options) {
@@ -57913,25 +58045,6 @@ var TokenInformation = class extends BaseResource {
 			sudo,
 			showExpanded,
 			body: { token }
-		});
-	}
-};
-// src/resources/UserStarredMetricsDashboard.ts
-var UserStarredMetricsDashboard = class extends BaseResource {
-	create(projectId, dashboardPath, options) {
-		const { sudo, showExpanded } = options || {};
-		return RequestHelper.get()(this, endpoint`projects/${projectId}/metrics/user_starred_dashboards`, {
-			sudo,
-			showExpanded,
-			searchParams: { dashboardPath }
-		});
-	}
-	remove(projectId, options) {
-		const { sudo, showExpanded, ...searchParams } = options || {};
-		return RequestHelper.del()(this, endpoint`projects/${projectId}/metrics/user_starred_dashboards`, {
-			sudo,
-			showExpanded,
-			searchParams
 		});
 	}
 };
@@ -58811,10 +58924,11 @@ var Groups = class extends BaseResource {
 		});
 	}
 	show(groupId, options) {
-		const { sudo, showExpanded } = options || {};
+		const { sudo, showExpanded, ...searchParams } = options || {};
 		return RequestHelper.get()(this, endpoint`groups/${groupId}`, {
 			sudo,
-			showExpanded
+			showExpanded,
+			searchParams
 		});
 	}
 	transfer(groupId, options) {
@@ -59644,7 +59758,6 @@ const resources = {
 	SecureFiles,
 	Tags,
 	TokenInformation,
-	UserStarredMetricsDashboard,
 	GroupAccessRequests,
 	GroupAccessTokens,
 	GroupActivityAnalytics,
@@ -59736,6 +59849,26 @@ function delay(ms) {
 		setTimeout(resolve, ms);
 	});
 }
+/**
+* Parse the Retry-After header into a delay in milliseconds.
+*
+* GitLab returns the number of seconds until the rate limit quota resets
+* (https://docs.gitlab.com/user/gitlab_com/rate_limits/#when-you-exceed-a-limit).
+* The HTTP-date form from RFC 9110 is also supported.
+*
+* Returns undefined when the header is absent or cannot be parsed.
+*/
+function getRetryAfterDelay(response) {
+	const header = response.headers.get("retry-after")?.trim();
+	if (!header) return void 0;
+	if (/^-?\d+$/.test(header)) {
+		const seconds = Number(header);
+		return seconds >= 0 ? seconds * 1e3 : void 0;
+	}
+	const resetTime = Date.parse(header);
+	if (Number.isNaN(resetTime)) return void 0;
+	return Math.max(0, resetTime - Date.now());
+}
 async function parseResponse(response, asStream = false) {
 	const { status, headers: rawHeaders } = response;
 	const headers = Object.fromEntries(rawHeaders.entries());
@@ -59794,7 +59927,7 @@ async function defaultRequestHandler(endpoint, options) {
 		if (response.ok) return parseResponse(response, asStream);
 		if (!retryCodes.includes(response.status)) await throwFailedRequestError(request, response);
 		lastStatus = response.status;
-		await delay(2 ** i * 250);
+		await delay(getRetryAfterDelay(response) ?? 2 ** i * 250);
 	}
 	throw new GitbeakerRetryError(`Could not successfully complete this request after ${maxRetries} retries, last status code: ${lastStatus}. ${lastStatus === 429 ? "Check the applicable rate limits for this endpoint" : "Verify the status of the endpoint"}.`);
 }
@@ -60022,7 +60155,6 @@ const { UserModeration: dist_UserModeration } = API;
 const { UserImpersonationTokens: dist_UserImpersonationTokens } = API;
 const { Users: dist_Users } = API;
 const { UserSSHKeys: dist_UserSSHKeys } = API;
-const { UserStarredMetricsDashboard: dist_UserStarredMetricsDashboard } = API;
 const { UserSupportPin: dist_UserSupportPin } = API;
 const { VirtualRegistriesCleanupPolicies: dist_VirtualRegistriesCleanupPolicies } = API;
 const { Vulnerabilities: dist_Vulnerabilities } = API;
