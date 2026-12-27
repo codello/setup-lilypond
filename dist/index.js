@@ -9551,6 +9551,14 @@ module.exports = class RLWrapperBlackAndWhite extends RateLimiterCompatibleAbstr
     return this.limiter.keyPrefix;
   }
 
+  get points() {
+    return this.limiter.points;
+  }
+
+  set points(value) {
+    this.limiter.points = value;
+  }
+
   get blockDuration() {
     return this.limiter.blockDuration;
   }
@@ -9731,6 +9739,20 @@ module.exports = class RLWrapperTimeouts extends RateLimiterInsuredAbstract {
     }
   }
 
+  // The wrapper has no points of its own, RateLimiterQueue reads them
+  get points() {
+    return this._limiter ? this._limiter.points : super.points;
+  }
+
+  set points(value) {
+    if (this._limiter) {
+      this._limiter.points = value;
+    } else {
+      // set by the constructor of RateLimiterAbstract
+      super.points = value;
+    }
+  }
+
   get timeoutMs() {
     return this._timeoutMs;
   }
@@ -9743,6 +9765,12 @@ module.exports = class RLWrapperTimeouts extends RateLimiterInsuredAbstract {
   }
 
   _run(funcName, params) {
+    // timeoutMs 0, the default, means no timeout. The promise turns an error
+    // the limiter throws synchronously into a rejection.
+    if (this.timeoutMs === 0) {
+      return new Promise((resolve) => resolve(this.limiter[funcName](...params)));
+    }
+
     return new Promise(async (resolve, reject) => {
       const timeout = setTimeout(() => {
         return reject(new Error('Operation timed out'));
@@ -11895,6 +11923,8 @@ class RateLimiterMongo extends RateLimiterStoreAbstract {
         .then((conn) => {
           this.client = conn;
           this._initCollection();
+        }, (err) => {
+          console.error(`Cannot connect to mongo for collection ${this.tableName}`, err);
         });
     } else {
       this._initCollection();
@@ -50307,6 +50337,7 @@ function get() {
 		const response = await service.requester.get(endpoint, {
 			...searchParams && { searchParams },
 			...sudo && { sudo },
+			...asStream && { asStream },
 			...signal && { signal }
 		});
 		const camelizeResponseBody = service.camelize || false;
@@ -56097,7 +56128,7 @@ var IssuesStatistics = class extends BaseResource {
 };
 // src/resources/JobArtifacts.ts
 var JobArtifacts = class extends BaseResource {
-	downloadArchive(projectId, { jobId, artifactPath, ref, job, sudo, showExpanded, ...searchParams } = {}) {
+	downloadArchive(projectId, { jobId, artifactPath, ref, job, sudo, showExpanded, asStream, ...searchParams } = {}) {
 		let url = "";
 		ensureRequiredParams({
 			jobId,
@@ -56118,6 +56149,7 @@ var JobArtifacts = class extends BaseResource {
 		return RequestHelper.get()(this, url, {
 			sudo,
 			showExpanded,
+			asStream,
 			searchParams
 		});
 	}
@@ -57290,10 +57322,11 @@ var ProjectHooks = class extends ResourceHooks {
 // src/resources/ProjectImportExports.ts
 var ProjectImportExports = class extends BaseResource {
 	download(projectId, options) {
-		const { sudo, showExpanded, ...searchParams } = options || {};
+		const { sudo, showExpanded, asStream, ...searchParams } = options || {};
 		return RequestHelper.get()(this, endpoint`projects/${projectId}/export/download`, {
 			sudo,
 			showExpanded,
+			asStream,
 			searchParams
 		});
 	}
